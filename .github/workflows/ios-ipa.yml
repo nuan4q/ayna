@@ -1,32 +1,30 @@
-name: iOS unsigned IPA
+name: iOS + watchOS unsigned IPA
 
-# Builds an unsigned iOS .ipa (Payload/Ayna.app) that can be installed with
-# AltStore / Sideloadly / TrollStore / Feather (the sideloading tool re-signs it).
+# Builds unsigned mobile artifacts for Ayna:
+#   ayna-unsigned.ipa               — iPhone/iPad app (Payload/Ayna.app)
+#   ayna-unsigned-with-watch.ipa    — same + embedded watch app (Payload/Ayna.app/Watch/…)
+#   ayna-watchos-unsigned.zip       — standalone watchOS .app bundle
+# Sideloading tools (AltStore / Sideloadly / Feather / TrollStore) re-sign the .ipa.
 on:
   workflow_dispatch:
     inputs:
       runner:
         description: "Runner label"
         required: false
-        default: "macos-26"
-      scheme:
-        description: "Xcode scheme"
-        required: false
-        default: "Ayna-iOS"
+        default: "macos-26-intel"
       configuration:
         description: "Build configuration"
         required: false
         default: "Release"
 
-jobs:
-  ipa:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
-    timeout-minutes: 45
-    env:
-      PROJECT: AynaMobile.xcodeproj
-      SCHEME: ${{ inputs.scheme || 'Ayna-iOS' }}
-      CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+env:
+  PROJECT: AynaMobile.xcodeproj
+  CONFIGURATION: ${{ inputs.configuration || 'Release' }}
 
+jobs:
+  ios-app:
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,19 +37,17 @@ jobs:
           echo "Selecting $XCODE26"
           sudo xcode-select -s "$XCODE26/Contents/Developer"
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
           xcodebuild -list -project "$PROJECT"
 
       - name: Resolve Swift packages
-        run: |
-          xcodebuild -project "$PROJECT" -scheme "$SCHEME" -resolvePackageDependencies || true
+        run: xcodebuild -project "$PROJECT" -scheme Ayna-iOS -resolvePackageDependencies || true
 
-      - name: Build unsigned device app
+      - name: Build unsigned iPhone app
         run: |
           set -o pipefail
           xcodebuild build \
             -project "$PROJECT" \
-            -scheme "$SCHEME" \
+            -scheme Ayna-iOS \
             -configuration "$CONFIGURATION" \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
@@ -60,30 +56,110 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             EXPANDED_CODE_SIGN_IDENTITY="" \
             PROVISIONING_PROFILE_SPECIFIER="" \
-            | tee build.log \
+            | tee build_ios.log \
             | grep -E "error:|BUILD SUCCEEDED|BUILD FAILED|The following build commands failed" -A 2 || true
-          grep -q "BUILD SUCCEEDED" build.log || (echo "=== ERRORS ===" && grep -n -E "error:" build.log | head -n 120 && exit 1)
+          grep -q "BUILD SUCCEEDED" build_ios.log || (echo "=== ERRORS ===" && grep -n -E "error:" build_ios.log | head -n 120 && exit 1)
 
-      - name: Package unsigned IPA
+      - name: Upload iPhone .app
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-app
+          path: build/Build/Products/*-iphoneos/Ayna.app
+          retention-days: 7
+
+  watch-app:
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode 26
         run: |
-          APP=$(find build/Build/Products -maxdepth 3 -type d -name "*.app" -path "*iphoneos*" | head -n 1)
-          if [ -z "$APP" ]; then
-            echo "No .app was produced:"
-            find build/Build/Products -maxdepth 3 -type d | head -n 40
-            exit 1
-          fi
-          echo "App bundle: $APP"
-          rm -rf out && mkdir -p out/Payload
-          cp -R "$APP" out/Payload/
-          (cd out && zip -qry ../ayna-unsigned.ipa Payload)
-          ls -lh ayna-unsigned.ipa
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" || true
-          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" || true
-          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || true
+          XCODE26=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode-26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$XCODE26" ]; then XCODE26=/Applications/Xcode.app; fi
+          sudo xcode-select -s "$XCODE26/Contents/Developer"
+          xcodebuild -version
 
-      - name: Upload IPA artifact
+      - name: Resolve Swift packages
+        run: xcodebuild -project "$PROJECT" -scheme Ayna-watchOS -resolvePackageDependencies || true
+
+      - name: Build unsigned watch app
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project "$PROJECT" \
+            -scheme Ayna-watchOS \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=watchOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            | tee build_watch.log \
+            | grep -E "error:|BUILD SUCCEEDED|BUILD FAILED|The following build commands failed" -A 2 || true
+          grep -q "BUILD SUCCEEDED" build_watch.log || (echo "=== WATCH ERRORS ===" && grep -n -E "error:" build_watch.log | head -n 120 && exit 1)
+
+      - name: Upload watch .app
+        uses: actions/upload-artifact@v4
+        with:
+          name: watch-app
+          path: build/Build/Products/*-watchos/*.app
+          retention-days: 7
+
+  package:
+    needs: [ios-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download iPhone app
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-app
+          path: ios
+
+      - name: Download watch app (optional)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: watch-app
+          path: watch
+
+      - name: Assemble unsigned IPAs
+        run: |
+          set -euo pipefail
+          IOS_APP=$(find ios -maxdepth 2 -type d -name "*.app" | head -n 1)
+          echo "iOS app: $IOS_APP"
+          rm -rf plain embedded && mkdir -p plain/Payload
+          cp -R "$IOS_APP" plain/Payload/
+          (cd plain && zip -qry ../ayna-unsigned.ipa Payload)
+          ls -lh ayna-unsigned.ipa
+
+          WATCH_APP=$(find watch -maxdepth 2 -type d -name "*.app" | head -n 1 || true)
+          if [ -n "$WATCH_APP" ]; then
+            echo "Watch app: $WATCH_APP"
+            mkdir -p embedded/Payload
+            cp -R "$IOS_APP" embedded/Payload/
+            mkdir -p "embedded/Payload/Ayna.app/Watch"
+            cp -R "$WATCH_APP" "embedded/Payload/Ayna.app/Watch/"
+            (cd embedded && zip -qry ../ayna-unsigned-with-watch.ipa Payload)
+            ls -lh ayna-unsigned-with-watch.ipa
+            (cd "$WATCH_APP/.." && zip -qry "$GITHUB_WORKSPACE/ayna-watchos-unsigned.zip" "$(basename "$WATCH_APP")")
+            ls -lh ayna-watchos-unsigned.zip
+          else
+            echo "watch artifact not available — skipping embedded variant"
+          fi
+
+      - name: Upload IPA artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ayna-unsigned-ipa
-          path: ayna-unsigned.ipa
+          path: |
+            ayna-unsigned.ipa
+            ayna-unsigned-with-watch.ipa
+            ayna-watchos-unsigned.zip
+          if-no-files-found: warn
           retention-days: 30
