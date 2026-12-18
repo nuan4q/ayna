@@ -1,0 +1,89 @@
+name: iOS unsigned IPA
+
+# Builds an unsigned iOS .ipa (Payload/Ayna.app) that can be installed with
+# AltStore / Sideloadly / TrollStore / Feather (the sideloading tool re-signs it).
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label"
+        required: false
+        default: "macos-26"
+      scheme:
+        description: "Xcode scheme"
+        required: false
+        default: "Ayna-iOS"
+      configuration:
+        description: "Build configuration"
+        required: false
+        default: "Release"
+
+jobs:
+  ipa:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 45
+    env:
+      PROJECT: AynaMobile.xcodeproj
+      SCHEME: ${{ inputs.scheme || 'Ayna-iOS' }}
+      CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode 26
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          XCODE26=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode-26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$XCODE26" ]; then XCODE26=/Applications/Xcode.app; fi
+          echo "Selecting $XCODE26"
+          sudo xcode-select -s "$XCODE26/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcodebuild -list -project "$PROJECT"
+
+      - name: Resolve Swift packages
+        run: |
+          xcodebuild -project "$PROJECT" -scheme "$SCHEME" -resolvePackageDependencies || true
+
+      - name: Build unsigned device app
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            | tee build.log \
+            | grep -E "error:|BUILD SUCCEEDED|BUILD FAILED|The following build commands failed" -A 2 || true
+          grep -q "BUILD SUCCEEDED" build.log || (echo "=== ERRORS ===" && grep -n -E "error:" build.log | head -n 120 && exit 1)
+
+      - name: Package unsigned IPA
+        run: |
+          APP=$(find build/Build/Products -maxdepth 3 -type d -name "*.app" -path "*iphoneos*" | head -n 1)
+          if [ -z "$APP" ]; then
+            echo "No .app was produced:"
+            find build/Build/Products -maxdepth 3 -type d | head -n 40
+            exit 1
+          fi
+          echo "App bundle: $APP"
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          (cd out && zip -qry ../ayna-unsigned.ipa Payload)
+          ls -lh ayna-unsigned.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || true
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ayna-unsigned-ipa
+          path: ayna-unsigned.ipa
+          retention-days: 30
